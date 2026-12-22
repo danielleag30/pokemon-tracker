@@ -1,30 +1,42 @@
 /**
- * Weekly price refresh. Re-fetches card JSON (which embeds TCGPlayer + Cardmarket
- * prices) from pokemontcg.io and overwrites raw_data on cards already in
- * cards_vectors. Does NOT recompute embeddings — embeddings depend on card text,
+ * Price refresh, one set per call.
+ *
+ * Re-fetches card JSON (which embeds TCGPlayer + Cardmarket prices) from
+ * pokemontcg.io for a single set and writes it onto cards already in
+ * cards_vectors. Does not recompute embeddings: those depend on card text,
  * not price.
  *
- * Pages at 250 (TCG API max) so a full ~14K refresh is ~56 requests.
- * Self-invokes for the next page to stay under Edge Function timeout.
+ * Driven by the `price-refresh-driver` pg_cron job, which calls this once a
+ * minute only while some set is due (see 20261222170000). Which set, and
+ * when, is decided in the database by claim_price_refresh_set(), from the
+ * per-set progress in price_refresh_sets:
+ *   - sets holding cards someone owns: refreshed if older than 20 hours, first
+ *   - every other set: refreshed if older than 7 days
  *
- * POST { page?: number }
+ * There is deliberately no self-chaining. The previous version fired the next
+ * page with an un-awaited fetch; the runtime dropped the worker mid-handoff
+ * and the chain died about 13 pages into 84, every week. Here a failed set is
+ * simply not marked checked, its claim lapses after 5 minutes, and a later
+ * tick retries it.
+ *
+ * POST {}                   -> claim and refresh the next due set
+ * POST { set_id: "swsh7" }  -> refresh that set now (manual / testing)
  */
 import { corsResponse, json, err, serveWithCors } from '../_shared/cors.ts';
 import { makeClient, tcgFetch } from '../_shared/supabase.ts';
 
 const PAGE_SIZE = 250;
+// Rows per refresh_card_prices call. 250 in one statement exceeded the 8s API
+// statement timeout; small batches keep each write well under it even when the
+// update can't be HOT and has to touch the HNSW index.
+const WRITE_BATCH = 40;
 const RETRY_BACKOFF_MS = [1000, 3000, 6000, 12000];
-const MAX_PAGE_GUARD = 500; // ~125k cards; a runaway-chain backstop
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Retry wrapper — pokemontcg.io has been measured at 20-50% 5xx. Without
- *  this a single bad page killed the entire ~82-page chain, which is why
- *  prices_updated_at was NULL on every row despite the cron firing on
- *  schedule since May (confirmed in the 2026-08-14 Actions run: the job
- *  reached the function fine and died on `{"error":"TCG 500"}`). */
+/** pokemontcg.io has been measured at 20-50% 5xx; retry with jittered backoff. */
 async function tcgFetchRetry(url: string): Promise<unknown> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= RETRY_BACKOFF_MS.length; attempt++) {
@@ -41,110 +53,119 @@ async function tcgFetchRetry(url: string): Promise<unknown> {
   throw lastError instanceof Error ? lastError : new Error('Unknown fetch error');
 }
 
-interface TCGCardPrice {
+function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+interface TCGCard {
   id: string;
-  tcgplayer?: unknown;
-  cardmarket?: unknown;
   [k: string]: unknown;
+}
+
+/** Every card upstream has for one set, across as many pages as it takes. */
+async function fetchSetCards(setId: string): Promise<TCGCard[]> {
+  const cards: TCGCard[] = [];
+  for (let page = 1; page <= 10; page++) {
+    const res = await tcgFetchRetry(
+      `https://api.pokemontcg.io/v2/cards?q=set.id:${encodeURIComponent(setId)}` +
+        `&page=${page}&pageSize=${PAGE_SIZE}&orderBy=number`,
+    ) as { data?: TCGCard[]; totalCount?: number };
+    const batch = res.data ?? [];
+    cards.push(...batch);
+    if (batch.length < PAGE_SIZE || cards.length >= (res.totalCount ?? 0)) break;
+  }
+  return cards;
 }
 
 serveWithCors(async (req) => {
   if (req.method === 'OPTIONS') return corsResponse();
   if (req.method !== 'POST') return err('POST only', 405);
 
+  const supabase = makeClient();
+  let setId: string | null = null;
+
   try {
-    const body = await req.json().catch(() => ({}));
-    const page: number = body.page ?? 1;
+    const body = await req.json().catch(() => ({})) as { set_id?: string };
 
-    const supabase = makeClient();
-    const now = new Date().toISOString();
-
-    function chainNext(nextPage: number) {
-      if (nextPage > MAX_PAGE_GUARD) return;
-      const selfUrl = `${Deno.env.get('SUPABASE_URL')}/functions/v1/refresh-prices`;
-      fetch(selfUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')}`,
-        },
-        body: JSON.stringify({ page: nextPage }),
-      }).catch(() => {});
+    if (typeof body.set_id === 'string' && body.set_id) {
+      setId = body.set_id;
+    } else {
+      const { data, error } = await supabase.rpc('claim_price_refresh_set');
+      if (error) return err(error.message);
+      setId = (data as string | null) ?? null;
     }
+    if (!setId) return json({ done: true, reason: 'nothing due' });
 
-    let data: { data: TCGCardPrice[]; totalCount: number; count: number; pageSize: number };
-    try {
-      data = await tcgFetchRetry(
-        `https://api.pokemontcg.io/v2/cards?page=${page}&pageSize=${PAGE_SIZE}&orderBy=id`
-      ) as typeof data;
-    } catch (e) {
-      // Skip this page rather than killing the chain. Prices are advisory and
-      // the next scheduled run re-covers the same pages, so one unreachable
-      // page costs a few stale cards — whereas aborting costs every page
-      // after it, which is exactly how this silently never completed.
-      const message = e instanceof Error ? e.message : 'Unknown fetch error';
-      console.error(`refresh-prices page ${page} unrecoverable, skipping: ${message}`);
-      chainNext(page + 1);
-      return json({ page, skipped: true, error: message });
-    }
-
-    const cards: TCGCardPrice[] = data.data ?? [];
-    if (cards.length === 0) {
-      return json({ done: true, page, updated: 0 });
-    }
-
-    // Only update cards that already exist in cards_vectors. We don't want
-    // refresh-prices to insert new cards — that's ingest-cards' job (it also
-    // computes embeddings).
-    const ids = cards.map((c) => c.id);
-    const { data: existing, error: selErr } = await supabase
+    // Cards we hold for this set. Only pokemontcg-sourced rows are refreshed
+    // here; TCGdex-sourced rows have their own backfill.
+    const { data: existingRows, error: selErr } = await supabase
       .from('cards_vectors')
       .select('card_id')
-      .in('card_id', ids);
-
+      .eq('set_id', setId)
+      .eq('data_source', 'pokemontcg');
     if (selErr) return err(selErr.message);
-    const existingIds = new Set((existing ?? []).map((r) => r.card_id as string));
+    const existing = new Set((existingRows ?? []).map((r) => r.card_id as string));
 
-    const updates = cards
-      .filter((c) => existingIds.has(c.id))
-      .map((card) => ({
-        card_id: card.id,
-        raw_data: card as unknown as Record<string, unknown>,
-        prices_updated_at: now,
-      }));
+    // Nothing of ours to price here (e.g. a set we only hold from TCGdex):
+    // mark it done without asking upstream.
+    if (existing.size === 0) {
+      const { error: finErr } = await supabase.rpc('finish_price_refresh_set', { p_set_id: setId });
+      if (finErr) return err(finErr.message);
+      return json({ set: setId, fetched: 0, updated: 0, skipped: 'no pokemontcg cards' });
+    }
 
-    let updatedCount = 0;
-    if (updates.length > 0) {
-      // One server-side statement instead of 250 parallel single-row updates.
-      // The RPC also enforces the two rules this function used to violate:
-      // never replace an existing cardmarket object with an upstream payload
-      // that has none (pokemontcg.io returns me3/me2pt5 with no pricing at
-      // all, which would have wiped the 419-card TCGdex backfill), and never
-      // touch a row whose data_source isn't 'pokemontcg'.
+    let upstream: TCGCard[];
+    try {
+      upstream = await fetchSetCards(setId);
+    } catch (e) {
+      // Leave the set unchecked; its claim lapses and a later tick retries it.
+      const message = e instanceof Error ? e.message : 'Unknown fetch error';
+      console.error(`refresh-prices ${setId}: upstream failed, will retry: ${message}`);
+      return json({ set: setId, retry: true, error: message });
+    }
+
+    // An empty answer for a set we hold cards in is an upstream hiccup, not a
+    // fact: don't mark the whole set checked on the strength of it.
+    if (upstream.length === 0 && existing.size > 0) {
+      console.error(`refresh-prices ${setId}: upstream returned no cards, will retry`);
+      return json({ set: setId, retry: true, error: 'upstream returned no cards' });
+    }
+
+    const updates = upstream
+      .filter((c) => existing.has(c.id))
+      .map((c) => ({ card_id: c.id, raw_data: c }));
+
+    let updated = 0;
+    let failedBatches = 0;
+    for (const batch of chunk(updates, WRITE_BATCH)) {
       const { data: affected, error: rpcErr } = await supabase.rpc('refresh_card_prices', {
-        p_updates: updates.map((u) => ({ card_id: u.card_id, raw_data: u.raw_data })),
+        p_updates: batch,
       });
       if (rpcErr) {
-        // Report but keep the chain alive — one bad page must not strand
-        // every page after it.
-        console.error(`refresh-prices page ${page} update failed: ${rpcErr.message}`);
+        failedBatches++;
+        console.error(`refresh-prices ${setId}: write failed (${batch.length} cards): ${rpcErr.message}`);
       } else {
-        updatedCount = typeof affected === 'number' ? affected : updates.length;
+        updated += typeof affected === 'number' ? affected : batch.length;
       }
     }
 
-    const hasMore = page * PAGE_SIZE < (data.totalCount ?? 0);
-    if (hasMore) chainNext(page + 1);
+    // If any write failed, leave those cards due so a later tick redoes them.
+    // The cards that did save are already stamped, so the retry is small.
+    if (failedBatches > 0) {
+      return json({ set: setId, fetched: upstream.length, updated, failedBatches, retry: true });
+    }
 
-    return json({
-      page,
-      fetched: cards.length,
-      updated: updatedCount,
-      total: data.totalCount,
-      hasMore,
-    });
+    const { error: finErr } = await supabase.rpc('finish_price_refresh_set', { p_set_id: setId });
+    if (finErr) {
+      console.error(`refresh-prices ${setId}: finish failed: ${finErr.message}`);
+      return json({ set: setId, fetched: upstream.length, updated, retry: true, error: finErr.message });
+    }
+
+    return json({ set: setId, fetched: upstream.length, updated });
   } catch (e) {
-    console.error('refresh-prices error:', e);
+    console.error(`refresh-prices ${setId ?? '?'} error:`, e);
     return err(e instanceof Error ? e.message : 'Internal error');
   }
 });

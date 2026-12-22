@@ -1,9 +1,9 @@
 name: Weekly Price Refresh
 
+# Manual only: refreshes one due set per run. Prices are kept current by the
+# price-refresh-driver pg_cron job (migration 20261222170000), which GitHub
+# can't disable for inactivity the way it did this workflow's schedule.
 on:
-  schedule:
-    - cron: '0 3 * * 2'  # Tuesday 3am UTC
-    - cron: '0 3 * * 5'  # Friday 3am UTC
   workflow_dispatch:
 
 jobs:
@@ -17,7 +17,7 @@ jobs:
             -X POST \
             -H "Authorization: Bearer ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}" \
             -H "Content-Type: application/json" \
-            -d '{"page": 1}' \
+            -d '{}' \
             "https://wmwpjkfgapqyyjsjuhos.supabase.co/functions/v1/refresh-prices")
           echo "Status: $STATUS"
           cat /tmp/response.json
@@ -26,12 +26,11 @@ jobs:
             echo "refresh-prices failed with HTTP $STATUS"
             exit 1
           fi
-          # The function self-invokes for subsequent pages; first call must report
-          # at least one update or signal done.
-          UPDATED=$(jq -r '.updated // 0' /tmp/response.json)
+          # One set per call: expect either a refreshed set or "nothing due".
+          SET=$(jq -r '.set // empty' /tmp/response.json)
           DONE=$(jq -r '.done // false' /tmp/response.json)
-          if [ "$UPDATED" = "0" ] && [ "$DONE" != "true" ]; then
-            echo "refresh-prices returned 0 updates and not done — likely a problem"
+          if [ -z "$SET" ] && [ "$DONE" != "true" ]; then
+            echo "refresh-prices returned neither a set nor done — likely a problem"
             exit 1
           fi
 
