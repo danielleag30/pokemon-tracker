@@ -1,9 +1,10 @@
 name: Weekly Card Ingest Check
 
+# Manual only. The schedule now lives in the database as the
+# daily-ingest-check pg_cron job (migration 20261222170000): GitHub disabled
+# this workflow's cron on 2026-10-19 because the repo is public and had gone
+# 60 days without a commit, and new sets silently stopped being discovered.
 on:
-  schedule:
-    # Every Monday at 06:00 UTC — picks up sets released over the weekend
-    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 jobs:

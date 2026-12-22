@@ -10,7 +10,9 @@
  *         a known upstream data quirk on a few sets, not a bug here) gets
  *         its ingest_queue row upserted to 'pending' if it isn't already
  *         mid-flight, then the ingest-cards chain is nudged once if nothing
- *         is currently 'processing'. Called weekly by GitHub Actions cron.
+ *         is currently 'processing'. Called daily at 06:00 UTC by the
+ *         daily-ingest-check pg_cron job (20261222170000). When nothing is
+ *         short it also refreshes the cached set list the app reads.
  */
 import { corsResponse, json, err, serveWithCors } from '../_shared/cors.ts';
 import { makeClient, tcgFetch } from '../_shared/supabase.ts';
@@ -138,7 +140,23 @@ serveWithCors(async (req) => {
       }
     }
 
-    return json({ checked: sets.length, gaps, reconciled, queued, triggered });
+    // With nothing left to ingest, publish the upstream set list to the cache
+    // the app's "By Set" page reads. Without this, a new set could sit fully
+    // ingested but invisible for up to SETS_TTL_MS (7 days) more. Only when
+    // there are no shortfalls: showing a set while it is still being ingested
+    // invites the set_cards_cache race in ingest-cards (opening a set mid-ingest
+    // makes the ingest skip cards). Stored unmodified, exactly as the cards
+    // function caches it; the TCGdex-only extras are merged on read there.
+    let setsCacheRefreshed = false;
+    if (shortfalls.length === 0 && sets.length > 0) {
+      const { error: cacheErr } = await supabase
+        .from('sets_cache')
+        .upsert({ cache_key: 'all_sets', data: setsData, cached_at: new Date().toISOString() });
+      if (cacheErr) console.error(`ingest-check: sets_cache refresh failed: ${cacheErr.message}`);
+      else setsCacheRefreshed = true;
+    }
+
+    return json({ checked: sets.length, gaps, reconciled, queued, triggered, setsCacheRefreshed });
   } catch (e) {
     return err(e instanceof Error ? e.message : 'Internal error');
   }
